@@ -9,12 +9,14 @@
 import type { KeyCredential, PoolConfig } from "./config.ts";
 import { maskKey } from "./config.ts";
 
-export type KeyOutcome = "ok" | "rate_limited" | "quota_exhausted" | "invalid" | "error";
+export type KeyOutcome = "ok" | "rate_limited" | "quota_exhausted" | "invalid" | "model_unavailable" | "error";
 
 export interface Lease {
 	key: string;
 	label: string;
 	acquiredAt: number;
+	/** Model this lease was acquired for; scopes "model_unavailable" reports. */
+	modelId?: string;
 	/** OAuth credential behind this key, when it has one (Cline accounts). */
 	credential?: KeyCredential;
 }
@@ -24,6 +26,7 @@ interface KeyStat {
 	rateLimited: number;
 	quotaLimited: number;
 	invalid: number;
+	modelUnavailable: number;
 	errors: number;
 	inflight: number;
 	cooldownUntil: number;
@@ -32,12 +35,14 @@ interface KeyStat {
 }
 
 function newStat(): KeyStat {
-	return { ok: 0, rateLimited: 0, quotaLimited: 0, invalid: 0, errors: 0, inflight: 0, cooldownUntil: 0, lastUsed: 0 };
+	return { ok: 0, rateLimited: 0, quotaLimited: 0, invalid: 0, modelUnavailable: 0, errors: 0, inflight: 0, cooldownUntil: 0, lastUsed: 0 };
 }
 
 export class KeyPool {
 	config: PoolConfig;
 	private stats = new Map<string, KeyStat>();
+	/** "<key>\u0000<modelId>" -> epoch ms until which that key is skipped for that model. */
+	private modelBlocks = new Map<string, number>();
 
 	constructor(config: PoolConfig) {
 		this.config = config;
@@ -50,6 +55,16 @@ export class KeyPool {
 			this.stats.set(key, s);
 		}
 		return s;
+	}
+
+	private blockKey(key: string, modelId: string): string {
+		return `${key}\u0000${modelId}`;
+	}
+
+	private isModelBlocked(key: string, modelId: string | undefined, now: number): boolean {
+		if (!modelId) return false;
+		const until = this.modelBlocks.get(this.blockKey(key, modelId));
+		return until !== undefined && until > now;
 	}
 
 	private enabledKeys(): { key: string; label: string; credential?: KeyCredential }[] {
@@ -74,25 +89,39 @@ export class KeyPool {
 	/**
 	 * Acquire a key lease. If every key is in cooldown, waits (signal-aware)
 	 * until the earliest cooldown expires, then acquires that key.
+	 *
+	 * With `modelId`, keys known to lack that model are skipped while another
+	 * key could still serve it (see the comment in the loop).
 	 */
-	async acquire(signal?: AbortSignal): Promise<Lease> {
+	async acquire(signal?: AbortSignal, modelId?: string): Promise<Lease> {
 		for (;;) {
 			if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 			const now = Date.now();
 			const candidates = this.enabledKeys()
 				.map((entry) => ({ ...entry, stat: this.stat(entry.key) }))
 				.filter((entry) => entry.stat.cooldownUntil <= now);
+			// Keys known to lack this model are skipped while any other key can
+			// still serve it (even one that is cooling: wait for it rather than
+			// re-hit a key that will 403 again). If every enabled key is blocked
+			// for the model, the blocks are ignored so the server's answer
+			// reaches the caller (the model may have been granted since).
+			const unblocked = this.enabledKeys().filter((entry) => !this.isModelBlocked(entry.key, modelId, now));
+			if (unblocked.length > 0) {
+				const capable = candidates.filter((entry) => !this.isModelBlocked(entry.key, modelId, now));
+				candidates.splice(0, candidates.length, ...capable);
+			}
 
 			if (candidates.length > 0) {
 				candidates.sort((a, b) => a.stat.inflight - b.stat.inflight || a.stat.lastUsed - b.stat.lastUsed);
 				const chosen = candidates[0]!;
 				chosen.stat.inflight++;
 				chosen.stat.lastUsed = now;
-				return { key: chosen.key, label: chosen.label, acquiredAt: now, credential: chosen.credential };
+				return { key: chosen.key, label: chosen.label, acquiredAt: now, modelId, credential: chosen.credential };
 			}
 
 			// All keys cooling: wait for the earliest recovery (bounded to 60s).
-			const cooldowns = this.enabledKeys().map((entry) => this.stat(entry.key).cooldownUntil);
+			const waitFor = this.enabledKeys().filter((entry) => !this.isModelBlocked(entry.key, modelId, now));
+			const cooldowns = (waitFor.length > 0 ? waitFor : this.enabledKeys()).map((entry) => this.stat(entry.key).cooldownUntil);
 			const earliest = Math.min(...cooldowns);
 			const waitMs = Math.max(250, Math.min(earliest - now, 60_000));
 			await this.sleep(waitMs, signal);
@@ -130,6 +159,17 @@ export class KeyPool {
 				s.invalid++;
 				s.cooldownUntil = Math.max(s.cooldownUntil, now + (this.config.invalidKeyCooldownMs ?? 600_000));
 				s.cooldownReason = "invalid";
+				break;
+			case "model_unavailable":
+				// The key is valid but not entitled to this model: skip it for this
+				// model only. Other models keep using the key.
+				s.modelUnavailable++;
+				if (lease.modelId) {
+					this.modelBlocks.set(
+						this.blockKey(lease.key, lease.modelId),
+						now + (this.config.invalidKeyCooldownMs ?? 600_000),
+					);
+				}
 				break;
 			case "error":
 				s.errors++;
@@ -196,6 +236,7 @@ export class KeyPool {
 		rateLimited: number;
 		quotaLimited: number;
 		invalid: number;
+		modelUnavailable: number;
 		errors: number;
 		cooldownRemainingMs: number;
 		cooldownReason?: string;
@@ -213,6 +254,7 @@ export class KeyPool {
 				rateLimited: s.rateLimited,
 				quotaLimited: s.quotaLimited,
 				invalid: s.invalid,
+				modelUnavailable: s.modelUnavailable,
 				errors: s.errors,
 				cooldownRemainingMs: Math.max(0, s.cooldownUntil - now),
 				cooldownReason: s.cooldownReason,

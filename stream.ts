@@ -28,6 +28,11 @@ import { zenClientHeadersSync } from "./zen-contract.ts";
 import { leaseAuthHeaders } from "./lease-auth.ts";
 
 const RATE_LIMIT_RE = /\b429\b|rate\s*limit|too many requests|quota\s*(exceed|limit)|requests per minute|requests per day/i;
+/**
+ * Hub answer for a valid key that has no entitlement to the requested model
+ * (HTTP 403). Scoped to the (key, model) pair, not the whole key.
+ */
+const MODEL_NOT_AVAILABLE_RE = /not available for this API key/i;
 const INVALID_KEY_RE = /\b40[13]\b|unauthorized|forbidden|invalid\s*(api\s*)?key|incorrect\s*(api\s*)?key|authentication/i;
 /**
  * Cline free models enforce a daily per-account quota and answer with
@@ -81,7 +86,7 @@ export function createRotatingStreamSimple(pool: KeyPool, apiName: string, notif
 				// One forced-token-refresh retry per acquired lease (401 → refresh → retry).
 				let refreshedForLease = false;
 				try {
-					lease = await pool.acquire(options?.signal);
+					lease = await pool.acquire(options?.signal, model.id);
 				} catch {
 					emitAborted(out, model);
 					return;
@@ -257,6 +262,12 @@ async function pump(
 
 		if (!relayedAny) {
 			if (captured.status !== 0) {
+				// A 403 may be key-scoped or model-scoped; only the body tells.
+				// Hold the event and let the error event classify it.
+				if (captured.status === 403) {
+					buffered.push(event);
+					continue;
+				}
 				const rotation = classifyStatus(captured);
 				if (rotation) {
 					return { kind: "rotate", outcome: rotation.outcome, problem: `HTTP ${captured.status}`, cooldownMs: rotation.cooldownMs, relayedAny };
@@ -305,6 +316,7 @@ function classify(
 	if (CLINE_QUOTA_RE.test(message)) {
 		return { outcome: "quota_exhausted", cooldownMs: parseClineQuotaResetMs(message) };
 	}
+	if (captured.status === 403 && MODEL_NOT_AVAILABLE_RE.test(message)) return { outcome: "model_unavailable" };
 	const fromStatus = classifyStatus(captured);
 	if (fromStatus) return fromStatus;
 	if (RATE_LIMIT_RE.test(message)) return { outcome: "rate_limited" };
@@ -321,6 +333,8 @@ function describeOutcome(outcome: KeyOutcome): string {
 			return "daily free limit reached";
 		case "invalid":
 			return "auth error";
+		case "model_unavailable":
+			return "model not available for key";
 		default:
 			return "error";
 	}
